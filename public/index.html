@@ -2,8 +2,6 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>One-Tap Photo Editor</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
 <style>
 :root{--bg:#f3faf8;--card:#fff;--tint:#e3f4f0;--tx:#1b2a28;--mu:#5f7370;--bd:#d3e6e2;--ac:#0b8a79;--ac2:#fff;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
@@ -265,28 +263,48 @@ async function rawJpegs(f){
 
 const isHeic=f=>/hei[cf]/i.test(f.type)||/\.hei[cf]$/i.test(f.name);
 function load(blob,name){return new Promise((ok,no)=>{const url=URL.createObjectURL(blob),img=new Image();img.onload=()=>ok({name,img,url,look,wm:true,rot:0});img.onerror=no;img.src=url})}
+// Photo converters are hosted with this site and load only when needed.
+const _scripts={};
+function loadScript(src){return _scripts[src]||(_scripts[src]=new Promise((ok,no)=>{const e=document.createElement('script');e.src=src;e.onload=ok;e.onerror=()=>{delete _scripts[src];no(new Error('could not load '+src))};document.head.appendChild(e)}))}
+async function heicViaHeic2any(f){
+ await loadScript('vendor/heic2any.min.js');
+ const b=await heic2any({blob:f,toType:'image/jpeg',quality:.92});return Array.isArray(b)?b[0]:b;
+}
+// Backup converter: a newer HEIC decoder, used when the first one can't read a file.
+async function heicViaLibheif(f){
+ await loadScript('vendor/libheif-bundle.js');
+ let L=libheif();if(L&&typeof L.then==='function')L=await L; // the bundle exposes a starter function
+ const imgs=new L.HeifDecoder().decode(new Uint8Array(await f.arrayBuffer()));
+ if(!imgs||!imgs.length)throw new Error('no image found');
+ const im=imgs[0],w=im.get_width(),h=im.get_height(),c=document.createElement('canvas');c.width=w;c.height=h;
+ const x=c.getContext('2d'),id=x.createImageData(w,h);
+ await new Promise((ok,no)=>im.display(id,r=>r?ok():no(new Error('HEIF processing error'))));
+ x.putImageData(id,0,0);
+ return await new Promise(r=>c.toBlob(r,'image/jpeg',.92));
+}
+async function heicToImage(f,name){
+ for(const fn of [heicViaHeic2any,heicViaLibheif]){
+  try{const b=await fn(f);if(b){const p=await load(b,name).catch(()=>null);if(p)return p}}catch(e){}
+ }
+ return null;
+}
 async function add(files){
- for(const f of [...files]){
-  if(!(f.type.startsWith('image/')||isHeic(f)||isRaw(f)))continue;
-  const name=f.name.replace(/\.[^.]+$/,'');
+ const list=[...files].filter(f=>f.type.startsWith('image/')||isHeic(f)||isRaw(f)),failed=[];
+ for(let i=0;i<list.length;i++){
+  const f=list[i],name=f.name.replace(/\.[^.]+$/,''),tag=list.length>1?' ('+(i+1)+' of '+list.length+')':'';
   try{
    let p=null;
    if(isRaw(f)){
-    $('msg').textContent='Reading '+f.name+'…';
+    $('msg').textContent='Reading '+f.name+tag+'…';
     for(const j of await rawJpegs(f)){p=await load(j,name).catch(()=>null);if(p)break}
-    if(!p){$('msg').textContent='Couldn’t find a preview inside '+f.name+'. Try exporting it as a JPG from your camera software.';continue}
    }else{
     p=await load(f,name).catch(()=>null);
-    if(!p){
-     if(!window.heic2any)throw 1;
-     $('msg').textContent='Converting '+f.name+'…';
-     let b=await heic2any({blob:f,toType:'image/jpeg',quality:.92});if(Array.isArray(b))b=b[0];
-     p=await load(b,name);
-    }
+    if(!p&&isHeic(f)){$('msg').textContent='Converting '+f.name+tag+'…';p=await heicToImage(f,name)}
    }
-   photos.push(p);if(cur<0)cur=0;refresh();$('msg').textContent='';
-  }catch(e){$('msg').textContent='Couldn’t open '+f.name+'. Try a JPG, PNG or HEIC photo.'}
+   if(p){photos.push(p);if(cur<0)cur=0;refresh()}else failed.push(f.name);
+  }catch(e){failed.push(f.name)}
  }
+ $('msg').textContent=failed.length?'Couldn’t open '+failed.join(', ')+'. If it’s a HEIC or RAW photo, export it as a JPG on your phone or camera software and add that instead.':'';
 }
 $('file').onchange=e=>{add(e.target.files);e.target.value=''};
 $('stage').ondragover=e=>{e.preventDefault();$('drop').classList.add('over')};
@@ -321,7 +339,7 @@ function needPay(){$('msg').textContent='Subscribe to download full-quality phot
 $('dl').onclick=async()=>{if(!paid)return needPay();const p=photos[cur];$('msg').textContent='Preparing…';saveFile(p.name+'-edited.jpg',await blobOf(p))};
 $('dlall').onclick=async()=>{
  if(!paid)return needPay();
- if(typeof JSZip==='undefined'){$('msg').textContent='ZIP tool didn’t load. Download photos one at a time.';return}
+ try{await loadScript('vendor/jszip.min.js')}catch(e){$('msg').textContent='ZIP tool didn’t load. Download photos one at a time.';return}
  const z=new JSZip();
  for(let i=0;i<photos.length;i++){$('msg').textContent='Processing '+(i+1)+' of '+photos.length+'…';z.file(photos[i].name+'-edited.jpg',await blobOf(photos[i]))}
  saveFile('edited-photos.zip',await z.generateAsync({type:'blob'}));
